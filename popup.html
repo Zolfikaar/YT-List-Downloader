@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>YouTube Playlist Downloader</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+
+<body>
+  <div class="container">
+    <div class="header">
+      <h1>YouTube Playlist Downloader</h1>
+      <p>Download videos from any YouTube playlist</p>
+    </div>
+
+    <div class="input-section">
+      <input type="text" id="playlistUrl" placeholder="Paste YouTube playlist URL here..." class="url-input">
+      <button id="analyzeBtn" class="analyze-btn">Analyze Playlist</button>
+      <button id="testBackendBtn" class="analyze-btn" style="margin-top: 8px; background: #38a169;">Test Backend Connection</button>
+    </div>
+
+    <div id="loading" class="loading hidden">
+      <div class="spinner"></div>
+      <p>Analyzing playlist...</p>
+    </div>
+
+    <div id="error" class="error hidden"></div>
+
+    <div id="playlistInfo" class="playlist-info hidden">
+      <div class="info-card">
+        <h3 id="playlistTitle"></h3>
+        <div class="info-grid">
+          <div class="info-item">
+            <span class="label">Channel:</span>
+            <span id="channelName"></span>
+          </div>
+          <div class="info-item">
+            <span class="label">Videos:</span>
+            <span id="videoCount"></span>
+          </div>
+          <div class="info-item">
+            <span class="label">Duration:</span>
+            <span id="totalDuration"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="format-section">
+        <h4>Download Format</h4>
+        <div class="format-options">
+          <div class="format-group">
+            <h5>Video Formats (High Quality)</h5>
+            <label class="format-option">
+              <input type="radio" name="format" value="mp4_1080p" checked>
+              <span class="format-label">MP4 1080p (Best Quality)</span>
+            </label>
+            <label class="format-option">
+              <input type="radio" name="format" value="mp4_720p">
+              <span class="format-label">MP4 720p (High Quality)</span>
+            </label>
+            <label class="format-option">
+              <input type="radio" name="format" value="webm_1080p">
+              <span class="format-label">WebM 1080p (Alternative)</span>
+            </label>
+            <label class="format-option">
+              <input type="radio" name="format" value="mp4_480p">
+              <span class="format-label">MP4 480p (Standard)</span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="download-section">
+        <button id="downloadAllBtn" class="download-btn">Download All Videos</button>
+        <button id="downloadSelectedBtn" class="download-btn secondary">Download Selected</button>
+        <button id="downloadAudioBtn" class="download-btn secondary">Download Audio Only (MP3)</button>
+        <button id="uncheckAllBtn" class="download-btn secondary">Uncheck All</button>
+      </div>
+
+      <div id="videoList" class="video-list hidden">
+        <h4>Videos in Playlist</h4>
+        <div id="videoItems" class="video-items"></div>
+      </div>
+    </div>
+
+    <div class="footer">
+      <p>Note: Downloads will be processed in the background</p>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+
+</html>

@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+  <title>Create Extension Icons</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      padding: 20px;
+    }
+
+    .icon-preview {
+      margin: 20px 0;
+    }
+
+    canvas {
+      border: 1px solid #ccc;
+      margin: 10px;
+    }
+  </style>
+</head>
+
+<body>
+  <h1>YouTube Playlist Downloader - Icon Generator</h1>
+  <p>This page will generate the required PNG icons for the Chrome extension.</p>
+  <p>The icons will be automatically downloaded to your Downloads folder.</p>
+
+  <div id="preview"></div>
+
+  <script>
+    function createIcon(size) {
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+
+      const ctx = canvas.getContext('2d');
+
+      // Create gradient background
+      const gradient = ctx.createLinearGradient(0, 0, size, size);
+      gradient.addColorStop(0, '#667eea');
+      gradient.addColorStop(1, '#764ba2');
+
+      // Fill background
+      ctx.fillStyle = gradient;
+      ctx.fillRect(0, 0, size, size);
+
+      // Add border
+      ctx.strokeStyle = '#4a5568';
+      ctx.lineWidth = Math.max(1, size / 32);
+      ctx.strokeRect(size * 0.1, size * 0.1, size * 0.8, size * 0.8);
+
+      // Add YouTube play button
+      ctx.fillStyle = 'white';
+      ctx.globalAlpha = 0.9;
+
+      const playSize = size * 0.3;
+      const playX = size * 0.35;
+      const playY = size * 0.35;
+
+      ctx.beginPath();
+      ctx.moveTo(playX, playY);
+      ctx.lineTo(playX + playSize, playY + playSize * 0.5);
+      ctx.lineTo(playX, playY + playSize);
+      ctx.closePath();
+      ctx.fill();
+
+      // Add download arrow
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = 'white';
+      ctx.lineWidth = Math.max(2, size / 16);
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      const arrowX = size * 0.5;
+      const arrowY = size * 0.6;
+      const arrowSize = size * 0.2;
+
+      // Arrow shaft
+      ctx.beginPath();
+      ctx.moveTo(arrowX, arrowY - arrowSize);
+      ctx.lineTo(arrowX, arrowY + arrowSize);
+      ctx.stroke();
+
+      // Arrow head
+      ctx.beginPath();
+      ctx.moveTo(arrowX - arrowSize * 0.3, arrowY + arrowSize * 0.7);
+      ctx.lineTo(arrowX, arrowY + arrowSize);
+      ctx.lineTo(arrowX + arrowSize * 0.3, arrowY + arrowSize * 0.7);
+      ctx.stroke();
+
+      // Download base
+      ctx.fillStyle = 'white';
+      const baseWidth = size * 0.15;
+      const baseHeight = size * 0.08;
+      ctx.fillRect(arrowX - baseWidth / 2, arrowY + arrowSize, baseWidth, baseHeight);
+
+      return canvas;
+    }
+
+    function downloadIcon(canvas, filename) {
+      canvas.toBlob(function (blob) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+        console.log('Downloaded:', filename);
+      }, 'image/png');
+    }
+
+    // Generate all icons
+    const sizes = [16, 48, 128];
+    const preview = document.getElementById('preview');
+
+    sizes.forEach(size => {
+      const canvas = createIcon(size);
+      const filename = `icon${size}.png`;
+
+      // Add preview
+      const div = document.createElement('div');
+      div.className = 'icon-preview';
+      div.innerHTML = `<h3>${size}x${size} Icon</h3>`;
+      div.appendChild(canvas);
+      preview.appendChild(div);
+
+      // Download the icon
+      setTimeout(() => {
+        downloadIcon(canvas, filename);
+      }, 1000);
+    });
+
+    // Instructions
+    const instructions = document.createElement('div');
+    instructions.innerHTML = `
+            <h2>Instructions:</h2>
+            <ol>
+                <li>The icons have been automatically downloaded to your Downloads folder</li>
+                <li>Move the downloaded icon files to the <code>icons/</code> folder in your extension directory</li>
+                <li>Uncomment the icons section in <code>manifest.json</code></li>
+                <li>Reload the extension in Chrome</li>
+            </ol>
+        `;
+    document.body.appendChild(instructions);
+  </script>
+</body>
+
+</html>
