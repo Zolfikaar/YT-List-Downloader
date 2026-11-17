@@ -1,395 +1,275 @@
-const express = require("express");
-const cors = require("cors");
-const { spawn } = require("child_process");
-const path = require("path");
-const fs = require("fs");
-const os = require("os");
+'use strict';
+const express = require('express');
+const cors = require('cors');
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+const os = require('node:os');
+const {
+  FORMATS, playlistIdFromUrl, isVideoId, safeName, videoArgs, normalizePlaylist,
+} = require('./lib');
 
-// Load environment variables
-// Try backend/.env first, then fall back to root/.env
-require("dotenv").config({ path: path.join(__dirname, ".env") });
-if (!process.env.PORT) {
-  require("dotenv").config({ path: path.join(__dirname, "..", ".env") });
+const PORT = Number(process.env.PORT || 3001);
+const HOST = '127.0.0.1'; // Never expose a local machine's file-control API on the LAN.
+const downloadRoot = process.env.DOWNLOAD_DIR || path.join(os.homedir(), 'Downloads', 'YouTube Downloads');
+const YTDLP_CMD = process.env.YT_DLP_BIN || process.env.PYTHON_CMD || (process.platform === 'win32' ? 'python' : 'python3');
+const YTDLP_PREFIX = process.env.YT_DLP_PREFIX ? [process.env.YT_DLP_PREFIX] : process.env.YT_DLP_BIN ? [] : ['-m', 'yt_dlp'];
+const MAX_ENTRIES = 2000;
+const jobs = new Map();
+let mostRecentJobId = null;
+let activeJobId = null;
+
+function allowedOrigin(origin) {
+  if (!origin) return true;
+  return origin.startsWith('chrome-extension://') || origin === `http://127.0.0.1:${PORT}` || origin === `http://localhost:${PORT}`;
 }
 
-const app = express();
-const PORT = process.env.PORT || 3000;
-const BACKEND_URL = process.env.BACKEND_URL || "http://localhost:3000";
+function createApp() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use((req, res, next) => allowedOrigin(req.get('Origin')) ? next() : res.status(403).json({ error: 'Origin is not allowed' }));
+  app.use(cors({ origin: (origin, cb) => cb(null, allowedOrigin(origin)), methods: ['GET', 'POST'] }));
+  app.use(express.json({ limit: '64kb' }));
+  app.get('/', (_req, res) => res.sendFile(path.join(__dirname, '..', 'index.html')));
+  app.get('/popup.js', (_req, res) => res.sendFile(path.join(__dirname, '..', 'popup.js')));
+  app.get('/popup.css', (_req, res) => res.sendFile(path.join(__dirname, '..', 'popup.css')));
+  app.use('/icons', express.static(path.join(__dirname, '..', 'icons'), { index: false }));
 
-// Middleware
-app.use(
-  cors({
-    origin: "*", // Allow all origins (for Chrome extension)
-    methods: ["GET", "POST", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization"],
-  })
-);
-app.use(express.json());
-app.use(express.static("public"));
-
-// Use user's Downloads folder
-const downloadsDir = path.join(os.homedir(), "Downloads", "YouTube Downloads");
-if (!fs.existsSync(downloadsDir)) {
-  fs.mkdirSync(downloadsDir, { recursive: true });
-}
-
-// Health check endpoint
-app.get("/health", (req, res) => {
-  res.json({
-    status: "OK",
-    timestamp: new Date().toISOString(),
-    backendUrl: BACKEND_URL,
-    downloadsDir: downloadsDir,
-  });
-});
-
-// Get available formats for a video
-app.get("/formats/:videoId", async (req, res) => {
-  const { videoId } = req.params;
-  const videoUrl = `https://www.youtube.com/watch?v=${videoId}`;
-
-  try {
-    const formats = await getVideoFormats(videoUrl);
-    res.json({ success: true, formats });
-  } catch (error) {
-    console.error("Error getting formats:", error);
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// Get direct download URL
-app.post("/download-url", async (req, res) => {
-  const { url, format } = req.body;
-
-  if (!url) {
-    return res.status(400).json({ success: false, error: "URL is required" });
-  }
-
-  try {
-    const downloadUrl = await getDownloadUrl(url, format);
-    res.json({ success: true, downloadUrl });
-  } catch (error) {
-    console.error("Error getting download URL:", error);
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// Download video to server
-app.post("/download", async (req, res) => {
-  const { url, format, filename } = req.body;
-
-  if (!url) {
-    return res.status(400).json({ success: false, error: "URL is required" });
-  }
-
-  try {
-    const result = await downloadVideo(url, format, filename);
-    res.json({ success: true, ...result });
-  } catch (error) {
-    console.error("Error downloading video:", error);
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// Get video info
-app.post("/info", async (req, res) => {
-  const { url } = req.body;
-
-  if (!url) {
-    return res.status(400).json({ success: false, error: "URL is required" });
-  }
-
-  try {
-    const info = await getVideoInfo(url);
-    res.json({ success: true, info });
-  } catch (error) {
-    console.error("Error getting video info:", error);
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// Open download folder
-app.post("/open-folder", async (req, res) => {
-  const { folderPath } = req.body;
-
-  if (!folderPath) {
-    return res
-      .status(400)
-      .json({ success: false, error: "Folder path is required" });
-  }
-
-  try {
-    // folderPath is just the playlist name, join with downloadsDir
-    const fullPath = path.join(downloadsDir, folderPath);
-
-    // Create folder if it doesn't exist
-    if (!fs.existsSync(fullPath)) {
-      fs.mkdirSync(fullPath, { recursive: true });
-    }
-
-    // Open folder using system command
-    const { exec } = require("child_process");
-    const command =
-      process.platform === "win32"
-        ? `explorer "${fullPath}"`
-        : process.platform === "darwin"
-        ? `open "${fullPath}"`
-        : `xdg-open "${fullPath}"`;
-
-    exec(command, (error) => {
-      if (error) {
-        console.error("Error opening folder:", error);
-        res.json({ success: false, error: "Could not open folder" });
-      } else {
-        res.json({ success: true });
-      }
-    });
-  } catch (error) {
-    console.error("Error opening folder:", error);
-    res.status(500).json({ success: false, error: error.message });
-  }
-});
-
-// Helper function to get video formats
-async function getVideoFormats(url) {
-  return new Promise((resolve, reject) => {
-    const ytdlp = spawn("python", [
-      "-m",
-      "yt_dlp",
-      "--list-formats",
-      "--no-playlist",
-      "--extractor-args",
-      "youtube:player_client=android,web",
-      url,
+  app.get('/health', async (_req, res) => {
+    const [ytDlp, ffmpeg, node] = await Promise.all([
+      probe(YTDLP_CMD, [...YTDLP_PREFIX, '--version']),
+      probe(process.env.FFMPEG_BIN || 'ffmpeg', ['-version']),
+      Promise.resolve({ available: Number(process.versions.node.split('.')[0]) >= 22, version: process.version }),
     ]);
-
-    let output = "";
-    let error = "";
-
-    ytdlp.stdout.on("data", (data) => {
-      output += data.toString();
-    });
-
-    ytdlp.stderr.on("data", (data) => {
-      error += data.toString();
-    });
-
-    ytdlp.on("close", (code) => {
-      if (code === 0) {
-        const formats = parseFormats(output);
-        resolve(formats);
-      } else {
-        reject(new Error(`yt-dlp failed: ${error}`));
-      }
-    });
+    res.json({ status: ytDlp.available && ffmpeg.available && node.available ? 'OK' : 'MISSING_DEPENDENCIES',
+      tools: { ytDlp, ffmpeg, node }, downloadRoot });
   });
+
+  app.post('/api/analyze', async (req, res) => {
+    const id = playlistIdFromUrl(req.body?.url);
+    if (!id) return res.status(400).json({ error: 'Enter a valid HTTPS YouTube playlist URL with a list ID.' });
+    try {
+      const url = `https://www.youtube.com/playlist?list=${id}`;
+      const stdout = await runCapture(YTDLP_CMD, [...YTDLP_PREFIX, '--ignore-config', '--js-runtimes', 'node', '--flat-playlist', '--dump-single-json', '--skip-download', '--no-warnings', url], 180000);
+      const result = normalizePlaylist(JSON.parse(stdout), id);
+      if (!result.videos.length) return res.status(422).json({ error: 'No accessible videos were found. Private or deleted videos may not appear.' });
+      if (result.videos.length > MAX_ENTRIES) return res.status(422).json({ error: `Playlist exceeds the ${MAX_ENTRIES} video limit.` });
+      res.json({ success: true, playlist: result });
+    } catch (err) { res.status(502).json({ error: friendlyError(err) }); }
+  });
+
+  app.post('/api/jobs', (req, res) => {
+    const { playlistTitle, videoIds, format } = req.body || {};
+    if (!Object.hasOwn(FORMATS, format) || !Array.isArray(videoIds) || !videoIds.length || videoIds.length > MAX_ENTRIES || !videoIds.every(isVideoId)) {
+      return res.status(400).json({ error: 'Invalid video list or download format.' });
+    }
+    if (typeof playlistTitle !== 'string' || playlistTitle.length > 300) return res.status(400).json({ error: 'Invalid playlist name.' });
+    if (activeJobId && ['running', 'paused', 'queued'].includes(jobs.get(activeJobId)?.status)) {
+      return res.status(409).json({ error: 'A download job is already active. Finish or cancel it first.' });
+    }
+    const job = {
+      id: require('node:crypto').randomUUID(),
+      playlistTitle: safeName(playlistTitle), videoIds: [...new Set(videoIds)], format,
+      status: 'queued', completed: 0, failed: 0, processed: 0, current: null,
+      percent: 0, results: [], createdAt: new Date().toISOString(),
+      cancelRequested: false, pauseRequested: false, child: null,
+    };
+    jobs.set(job.id, job);
+    mostRecentJobId = job.id;
+    activeJobId = job.id;
+    setImmediate(() => processJob(job).catch(e => {
+      job.status = 'failed'; job.results.push({ error: friendlyError(e) });
+      if (activeJobId === job.id) activeJobId = null;
+    }));
+    res.status(202).json({ success: true, job: publicJob(job) });
+  });
+
+  app.get('/api/jobs/latest', (_req, res) => {
+    const job = mostRecentJobId && jobs.get(mostRecentJobId);
+    res.json({ job: job ? publicJob(job) : null });
+  });
+
+  app.get('/api/jobs/:id', (req, res) => {
+    const job = jobs.get(req.params.id);
+    if (!job) return res.status(404).json({ error: 'Job not found.' });
+    res.json({ job: publicJob(job) });
+  });
+
+  app.post('/api/jobs/:id/:action', (req, res, next) => {
+    const { id, action } = req.params;
+    if (!['pause', 'resume', 'cancel'].includes(action)) return next();
+    const job = jobs.get(id);
+    if (!job) return res.status(404).json({ error: 'Job not found.' });
+    if (action === 'pause' && ['running', 'queued'].includes(job.status)) {
+      job.pauseRequested = true;
+      job.status = 'paused'; // Currently running video is allowed to finish.
+    } else if (action === 'resume' && job.status === 'paused') {
+      job.pauseRequested = false;
+      job.status = 'running';
+    } else if (action === 'cancel' && ['queued', 'paused', 'running'].includes(job.status)) {
+      job.cancelRequested = true;
+      job.pauseRequested = false;
+      job.status = 'cancelled';
+      if (job.child) stopChild(job.child);
+    }
+    res.json({ job: publicJob(job) });
+  });
+
+  app.post('/api/jobs/:id/open-folder', (req, res) => {
+    const job = jobs.get(req.params.id);
+    if (!job) return res.status(404).json({ error: 'Job not found.' });
+    const dir = path.join(downloadRoot, job.playlistTitle);
+    if (!fs.existsSync(dir)) return res.status(404).json({ error: 'Download folder does not exist yet.' });
+    const command = process.platform === 'win32' ? 'explorer' : process.platform === 'darwin' ? 'open' : 'xdg-open';
+    try {
+      const proc = spawn(command, [dir], { detached: true, stdio: 'ignore' });
+      proc.on('error', err => console.error('Folder opening error:', err.message));
+      proc.unref();
+      res.json({ success: true, folder: dir });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+  });
+
+  app.use((err, _req, res, _next) => res.status(400).json({ error: err.message || 'Bad request' }));
+  return app;
 }
 
-// Helper function to get download URL
-async function getDownloadUrl(url, format) {
-  return new Promise((resolve, reject) => {
-    const args = [
-      "-m",
-      "yt_dlp",
-      "-f",
-      format,
-      "-g",
-      "--no-playlist",
-      "--extractor-args",
-      "youtube:player_client=android,web",
-    ];
-
-    const ytdlp = spawn("python", [...args, url]);
-
-    let output = "";
-    let error = "";
-
-    ytdlp.stdout.on("data", (data) => {
-      output += data.toString();
-    });
-
-    ytdlp.stderr.on("data", (data) => {
-      error += data.toString();
-    });
-
-    ytdlp.on("close", (code) => {
-      if (code === 0) {
-        const urls = output.trim().split("\n");
-        resolve(urls[0]); // Return first URL (video URL)
-      } else {
-        reject(new Error(`yt-dlp failed: ${error}`));
-      }
-    });
-  });
+function publicJob(job) {
+  return {
+    id: job.id, playlistTitle: job.playlistTitle, format: job.format,
+    status: job.status, total: job.videoIds.length, completed: job.completed,
+    failed: job.failed, processed: job.processed, current: job.current,
+    percent: job.percent, results: job.results, createdAt: job.createdAt,
+  };
 }
 
-// Helper function to download video
-async function downloadVideo(url, format, filename) {
-  return new Promise((resolve, reject) => {
-    const outputPath = path.join(downloadsDir, filename);
-
-    // Determine if this is audio-only or video+audio
-    const isAudioOnly = format === "mp3_audio";
-
-    // Map format to high-quality yt-dlp format selectors
-    let actualFormat;
-    if (format === "mp3_audio") {
-      actualFormat = "bestaudio";
-    } else if (format === "mp4_1080p") {
-      actualFormat = "best[height<=1080]";
-    } else if (format === "mp4_720p") {
-      actualFormat = "best";
-    } else if (format === "mp4_480p") {
-      actualFormat = "best[height<=480]";
-    } else if (format === "webm_1080p") {
-      actualFormat = "best[height<=1080][ext=webm]";
-    } else {
-      actualFormat = "best";
-    }
-
-    console.log(`isAudioOnly: ${isAudioOnly}`);
-    console.log(`actualFormat: ${actualFormat}`);
-
-    const args = [
-      "-m",
-      "yt_dlp",
-      "-f",
-      actualFormat,
-      "-o",
-      outputPath,
-      "--no-playlist",
-    ];
-
-    // Add audio-specific flags only for audio-only downloads
-    if (isAudioOnly) {
-      // For audio-only, extract to MP3 with best quality
-      args.push("--extract-audio");
-      args.push("--audio-format", "mp3");
-      args.push("--audio-quality", "0");
-    } else {
-      // For video downloads, ensure MP4 output and high quality
-      args.push("--merge-output-format", "mp4");
-      args.push("--embed-metadata");
-    }
-
-    // Add common flags for better quality
-    args.push("--no-part", "--no-mtime");
-    // Use supported clients for better compatibility
-    args.push("--extractor-args");
-    args.push("youtube:player_client=android,web");
-
-    console.log(`\n=== DOWNLOAD START ===`);
-    console.log(`URL: ${url}`);
-    console.log(`Format: ${actualFormat}`);
-    console.log(`Output: ${outputPath}`);
-    console.log(`Full command: python ${args.join(" ")}`);
-    console.log(`======================\n`);
-
-    const ytdlp = spawn("python", [...args, url]);
-
-    let progress = "";
-    let error = "";
-
-    ytdlp.stdout.on("data", (data) => {
-      const output = data.toString();
-      progress += output;
-      console.log("yt-dlp stdout:", output);
-    });
-
-    ytdlp.stderr.on("data", (data) => {
-      const output = data.toString();
-      error += output;
-      console.log("yt-dlp stderr:", output);
-    });
-
-    ytdlp.on("close", (code) => {
-      if (code === 0) {
-        resolve({
-          filePath: outputPath,
-          filename: filename,
-          size: fs.existsSync(outputPath) ? fs.statSync(outputPath).size : 0,
-        });
-      } else {
-        reject(new Error(`yt-dlp failed: ${error}`));
+async function processJob(job) {
+  const folder = path.join(downloadRoot, job.playlistTitle);
+  fs.mkdirSync(folder, { recursive: true });
+  job.status = job.pauseRequested ? 'paused' : 'running';
+  try {
+    for (const id of job.videoIds) {
+      while (job.pauseRequested && !job.cancelRequested) await delay(200);
+      if (job.cancelRequested) break;
+      job.status = 'running';
+      job.current = { videoId: id, percent: 0 };
+      job.percent = 0;
+      try {
+        const filepath = await downloadOne(job, id, folder);
+        if (job.cancelRequested) break;
+        job.completed++;
+        job.results.push({ videoId: id, status: 'completed', file: filepath });
+      } catch (err) {
+        if (job.cancelRequested) break;
+        job.failed++;
+        job.results.push({ videoId: id, status: 'failed', error: friendlyError(err) });
       }
-    });
-  });
-}
-
-// Helper function to get video info
-async function getVideoInfo(url) {
-  return new Promise((resolve, reject) => {
-    const ytdlp = spawn("python", [
-      "-m",
-      "yt_dlp",
-      "--dump-json",
-      "--no-playlist",
-      url,
-    ]);
-
-    let output = "";
-    let error = "";
-
-    ytdlp.stdout.on("data", (data) => {
-      output += data.toString();
-    });
-
-    ytdlp.stderr.on("data", (data) => {
-      error += data.toString();
-    });
-
-    ytdlp.on("close", (code) => {
-      if (code === 0) {
-        try {
-          const info = JSON.parse(output);
-          resolve(info);
-        } catch (parseError) {
-          reject(new Error("Failed to parse video info"));
-        }
-      } else {
-        reject(new Error(`yt-dlp failed: ${error}`));
-      }
-    });
-  });
-}
-
-// Helper function to parse formats output
-function parseFormats(output) {
-  const lines = output.split("\n");
-  const formats = [];
-
-  for (const line of lines) {
-    if (line.includes("ID") && line.includes("EXT")) {
-      continue; // Skip header
+      job.processed++;
+      job.current = null;
+      job.percent = 0;
     }
-
-    const match = line.match(/^(\d+)\s+(\w+)\s+(\d+x\d+|\w+)\s+(.+)$/);
-    if (match) {
-      const [, id, ext, resolution, info] = match;
-      formats.push({
-        id: id.trim(),
-        ext: ext.trim(),
-        resolution: resolution.trim(),
-        info: info.trim(),
-      });
-    }
+    if (!job.cancelRequested) job.status = job.failed > 0 ? 'completed_with_errors' : 'completed';
+  } finally {
+    job.current = null;
+    job.child = null;
+    if (activeJobId === job.id) activeJobId = null;
   }
-
-  return formats;
 }
 
-// Error handling middleware
-app.use((error, req, res, next) => {
-  console.error("Server error:", error);
-  res.status(500).json({ success: false, error: "Internal server error" });
-});
+function downloadOne(job, id, folder) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(YTDLP_CMD, [...YTDLP_PREFIX, ...videoArgs(id, job.format, folder)], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    job.child = proc;
+    let output = '', errors = '', filepath = null;
+    const receiveLine = (line) => {
+      const fileMarker = line.indexOf('FILE:');
+      if (fileMarker >= 0) filepath = line.slice(fileMarker + 5).trim();
+      const m = line.match(/(?:PROGRESS:|\[download\]\s+)(\d+(?:\.\d+)?)%/);
+      if (m && job.current) job.current.percent = Math.min(100, Number(m[1]));
+    };
+    proc.stdout.setEncoding('utf8');
+    proc.stderr.setEncoding('utf8');
+    proc.stdout.on('data', data => {
+      output += data;
+      let idx;
+      while ((idx = output.indexOf('\n')) !== -1) { receiveLine(output.slice(0, idx)); output = output.slice(idx + 1); }
+      if (output.length > 10000) output = output.slice(-10000);
+    });
+    proc.stderr.on('data', data => { errors = (errors + data).slice(-4000); });
+    proc.on('error', reject);
+    proc.on('close', code => {
+      if (job.child === proc) job.child = null;
+      if (output) receiveLine(output);
+      if (job.cancelRequested) return reject(new Error('Cancelled'));
+      if (code !== 0) return reject(new Error(errors.trim() || `yt-dlp exited with code ${code}`));
+      // after_move:filepath can be inconsistent across yt-dlp versions.
+      // Only accept a file that really exists and belongs to this video ID.
+      const verified = filepath && fs.existsSync(filepath) ? filepath : findOutput(folder, id, job.format);
+      if (!verified) return reject(new Error('yt-dlp did not produce a verified output file. ' + errors.slice(-600)));
+      resolve(verified);
+    });
+  });
+}
 
-// Start server
-app.listen(PORT, () => {
-  console.log(`YouTube Downloader Backend running on port ${PORT}`);
-  console.log(`Health check: http://localhost:${PORT}/health`);
-  console.log(`Backend URL: ${BACKEND_URL}`);
-  console.log(`Downloads directory: ${downloadsDir}`);
-});
+function findOutput(folder, videoId, format) {
+  const extension = format === 'mp3_audio' ? '.mp3' : '.mp4';
+  try {
+    const suffix = `[${videoId}]${extension}`;
+    const files = fs.readdirSync(folder).filter(name => name.endsWith(suffix));
+    if (!files.length) return null;
+    return path.join(folder, files.sort()[0]);
+  } catch { return null; }
+}
 
-module.exports = app;
+function runCapture(command, args, timeoutMs) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '', stderr = '', resolved = false;
+    const timeout = setTimeout(() => { stopChild(child); reject(new Error('The operation timed out.')); }, timeoutMs);
+    function finish(err, value) { if (!resolved) { resolved = true; clearTimeout(timeout); err ? reject(err) : resolve(value); } }
+    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
+    child.stdout.on('data', d => { stdout += d; if (stdout.length > 16_000_000) { stopChild(child); finish(new Error('Playlist response too large.')); } });
+    child.stderr.on('data', d => { stderr = (stderr + d).slice(-4000); });
+    child.on('error', finish);
+    child.on('close', code => finish(code === 0 ? null : new Error(stderr || `yt-dlp exited with code ${code}`), stdout));
+  });
+}
+
+function probe(command, args) {
+  return new Promise(resolve => {
+    let settled = false;
+    try {
+      const child = spawn(command, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      let text = '';
+      const timeout = setTimeout(() => { stopChild(child); done(false, 'Timed out'); }, 6000);
+      function done(available, version) { if (!settled) { settled = true; clearTimeout(timeout); resolve({ available, version }); } }
+      child.stdout.on('data', d => text += d.toString());
+      child.on('error', err => done(false, err.message));
+      child.on('close', code => done(code === 0, text.split('\n')[0].trim().slice(0, 160)));
+    } catch (err) { if (!settled) resolve({ available: false, version: err.message }); }
+  });
+}
+
+function stopChild(child) {
+  if (!child?.pid) return;
+  if (process.platform === 'win32') {
+    const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true });
+    killer.on('error', () => child.kill());
+  } else child.kill('SIGTERM');
+}
+
+function friendlyError(err) {
+  const message = String(err?.message || err || 'Unknown error');
+  if (err?.code === 'ENOENT') return 'yt-dlp or Python executable not found. Check installation and PATH.';
+  if (/ffmpeg.*not found|ffprobe.*not found/i.test(message)) return 'FFmpeg is missing. Install it and ensure it is on PATH.';
+  if (/Sign in to confirm|not a bot|HTTP Error 403|PO Token/i.test(message)) return 'YouTube refused this request. Update yt-dlp and check the video accessibility. ' + message.slice(-350);
+  return message.slice(-650);
+}
+function delay(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
+
+if (require.main === module) {
+  createApp().listen(PORT, HOST, () => {
+    console.log(`YT List Downloader: http://${HOST}:${PORT}`);
+    console.log(`Downloads: ${downloadRoot}`);
+  });
+}
+module.exports = { createApp, publicJob, runCapture, friendlyError };
